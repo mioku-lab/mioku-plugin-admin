@@ -5,7 +5,12 @@ import type {
   MessageEvent,
   MiokuContext,
 } from "mioku";
-import { extractImageUrls, getAtUserId, getMemberRole } from "../config";
+import {
+  extractImageUrls,
+  getAtUserId,
+  getMemberRole,
+  tryGetMemberRole,
+} from "../config";
 import {
   getGroupVerifyConfig,
   hasCustomPrompt,
@@ -104,7 +109,17 @@ export function registerVerifyCommands(options: VerifyCommandOptions) {
     },
     async (c) => {
       const { ctx, event, bot, groupIdNum, selfId } = c;
-      const botRole = await getMemberRole(bot, groupIdNum, selfId);
+      const botRole = await tryGetMemberRole(bot, groupIdNum, selfId);
+      if (botRole === undefined) {
+        await replyAdminErrorNotice({
+          ctx,
+          event,
+          instruction:
+            "用户想开启入群验证，但查询Bot在本群的成员身份失败（接口异常或群成员信息尚未就绪）。请告诉用户稍后再试，不要断言Bot不是管理员。",
+          fallbackMessage: "没能查到我的群身份，稍后再试哦～",
+        });
+        return;
+      }
       if (botRole !== "owner" && botRole !== "admin") {
         await replyAdminErrorNotice({
           ctx,

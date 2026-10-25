@@ -1,4 +1,3 @@
-
 export interface AdminConfig {
   notifyTarget: string[];
   notifyFriendMsg: boolean;
@@ -104,14 +103,15 @@ export function parseDuration(text: string): number {
 
 import type { Bot } from "mioku";
 
-
 interface SegmentLike {
   type: string;
   data?: Record<string, unknown>;
 }
 
 // 从消息中提取图片URL
-export function extractImageUrl(message: readonly SegmentLike[] | null | undefined): string | undefined {
+export function extractImageUrl(
+  message: readonly SegmentLike[] | null | undefined,
+): string | undefined {
   if (!Array.isArray(message)) return undefined;
   for (const seg of message) {
     if (seg.type === "image") {
@@ -123,7 +123,9 @@ export function extractImageUrl(message: readonly SegmentLike[] | null | undefin
   return undefined;
 }
 
-export function extractImageUrls(message: readonly SegmentLike[] | null | undefined): string[] {
+export function extractImageUrls(
+  message: readonly SegmentLike[] | null | undefined,
+): string[] {
   if (!Array.isArray(message)) return [];
   const urls: string[] = [];
   for (const seg of message) {
@@ -143,8 +145,7 @@ export function getAtUserId(
   if (!Array.isArray(message)) return undefined;
   const atSeg = message.find(
     (seg) =>
-      seg.type === "at" &&
-      String(seg.data?.qq ?? seg.data?.target) !== "all",
+      seg.type === "at" && String(seg.data?.qq ?? seg.data?.target) !== "all",
   );
   if (!atSeg) return undefined;
   const id = String(atSeg.data?.qq ?? atSeg.data?.target ?? "").trim();
@@ -159,7 +160,11 @@ function qlogoUrl(host: string, id: string, suffix: string): string {
 
 // 获取群成员头像URL
 export function getAvatarUrl(userId: string): string {
-  return qlogoUrl("q1.qlogo.cn/g?b=qq&nk=", String(userId ?? "").trim(), "&s=640");
+  return qlogoUrl(
+    "q1.qlogo.cn/g?b=qq&nk=",
+    String(userId ?? "").trim(),
+    "&s=640",
+  );
 }
 
 // 获取群头像URL
@@ -175,10 +180,19 @@ export async function getMemberRole(
   groupId: string | number,
   userId: string | number,
 ): Promise<string> {
+  return (await tryGetMemberRole(bot, groupId, userId)) ?? "member";
+}
+
+export async function tryGetMemberRole(
+  bot: Bot,
+  groupId: string | number,
+  userId: string | number,
+): Promise<string | undefined> {
   try {
     const info = await bot.getMemberInfo(groupId, userId);
-    return info?.role || "member";
+    if (!info) return undefined;
+    return info.role || "member";
   } catch {
-    return "member";
+    return undefined;
   }
 }

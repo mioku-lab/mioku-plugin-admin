@@ -1,6 +1,8 @@
-import type { Bot, MiokuContext } from "mioku";
+import type { Bot, MiokuContext, RouteEvent } from "mioku";
 import type { VerifyConfig } from "./config";
 import type { PendingVerify } from "./types";
+
+type ReactionEvent = RouteEvent<"notice.group.reaction">;
 
 export async function sendReactionPrompt(
   ctx: MiokuContext,
@@ -22,10 +24,10 @@ export async function sendReactionPrompt(
   }
   if (messageId == null || messageId === "") return;
   p.promptMessageId = messageId;
-  await addReaction(bot, messageId, cfg.reactionEmojiId, ctx);
+  await addReaction(bot, String(messageId), cfg.reactionEmojiId, ctx);
 }
 
-/** 表态能力按平台探测:icqq 扩展方法优先,其次 OneBot 原生 action */
+/** 表态能力按平台探测:icqq/milky 有 setReaction,onebotv11 走原生 action */
 export async function addReaction(
   bot: Bot,
   messageId: string,
@@ -75,37 +77,65 @@ function seqOfIcqqMessageId(messageId: string | number): number {
   }
 }
 
-export function isReactionPass(p: PendingVerify, event: unknown): boolean {
-  if (!p.promptMessageId) return false;
-  const ev = event as { raw?: unknown };
-  const raw = (ev.raw ?? event) as {
-    message_id?: unknown;
-    likes?: unknown;
-    notice_type?: unknown;
-    sub_type?: unknown;
-    set?: unknown;
+function pickId(value: unknown): string {
+  if (value === undefined || value === null) return "";
+  return String(value).trim();
+}
+
+/** icqq:seq 定位被回应的消息,id 为表情,set 区分添加/取消 */
+export function isIcqqReactionPass(
+  p: PendingVerify,
+  event: ReactionEvent,
+): boolean {
+  const raw = (event.raw ?? {}) as {
     seq?: unknown;
     id?: unknown;
+    set?: unknown;
   };
+  if (raw.set === false) return false;
+  const seq = seqOfIcqqMessageId(String(p.promptMessageId ?? ""));
+  return (
+    seq > 0 &&
+    Number(raw.seq) === seq &&
+    pickId(raw.id) === String(p.reactionEmojiId || "")
+  );
+}
+
+export function isOneBotReactionPass(
+  p: PendingVerify,
+  event: ReactionEvent,
+): boolean {
+  const raw = (event.raw ?? {}) as {
+    message_id?: unknown;
+    likes?: unknown;
+    action_type?: unknown;
+  };
+  const action = pickId(raw.action_type);
+  if (action === "remove" || action === "unset") return false;
+  if (!p.promptMessageId) return false;
+  if (pickId(raw.message_id) !== String(p.promptMessageId)) return false;
+  if (!Array.isArray(raw.likes)) return false;
   const emojiId = String(p.reactionEmojiId || "");
-
-  if (
-    raw?.sub_type === "reaction" &&
-    String(raw.notice_type ?? "") === "group"
-  ) {
-    if (raw.set === false) return false;
-    const seq = seqOfIcqqMessageId(p.promptMessageId);
-    return (
-      seq > 0 && Number(raw.seq) === seq && String(raw.id ?? "") === emojiId
-    );
-  }
-
-  if (String(raw?.message_id ?? "") !== String(p.promptMessageId ?? "")) {
-    return false;
-  }
-  const likes: unknown[] = Array.isArray(raw?.likes) ? raw.likes : [];
-  return likes.some((l) => {
-    const item = l as { emoji_id?: unknown };
-    return String(item?.emoji_id || "") === emojiId;
+  return raw.likes.some((item) => {
+    if (!item || typeof item !== "object") return false;
+    return pickId((item as { emoji_id?: unknown }).emoji_id) === emojiId;
   });
+}
+
+export function isMilkyReactionPass(
+  p: PendingVerify,
+  event: ReactionEvent,
+): boolean {
+  const record = event as unknown as {
+    face_id?: unknown;
+    message_id?: unknown;
+    action_type?: unknown;
+  };
+  const action = pickId(record.action_type);
+  if (action === "remove" || action === "unset") return false;
+  if (!p.promptMessageId) return false;
+  return (
+    pickId(record.message_id) === String(p.promptMessageId) &&
+    pickId(record.face_id) === String(p.reactionEmojiId || "")
+  );
 }

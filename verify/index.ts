@@ -1,7 +1,7 @@
 import type { Bot, MiokuContext, RouteEvent } from "mioku";
 
 import { existsSync } from "fs";
-import { getMemberRole } from "../config";
+import { tryGetMemberRole } from "../config";
 import { resolveMemberName, triggerSingleWelcome } from "../notify/welcome";
 import {
   getGroupVerifyConfig,
@@ -15,7 +15,13 @@ import type {
   VerifyControllerOptions,
 } from "./types";
 import { clearTimers, getPendingMap, pendingKey } from "./state";
-import { addReaction, isReactionPass, sendReactionPrompt } from "./reaction";
+import {
+  addReaction,
+  isIcqqReactionPass,
+  isMilkyReactionPass,
+  isOneBotReactionPass,
+  sendReactionPrompt,
+} from "./reaction";
 import { isNumberAnswerCorrect, sendNumberPrompt } from "./number";
 import { checkChiralAnswer, prepareChiral } from "./chiral";
 import { getGroupPromptImagePath } from "../utils/prompt-image-store";
@@ -81,34 +87,36 @@ export function createVerifyController(
     clearTimers(p);
     pending.delete(pendingKey(p.selfId, p.groupId, p.userId));
 
-    if (
-      p.mode === "reaction" &&
-      p.promptMessageId &&
-      bot
-    ) {
+    if (p.mode === "reaction" && p.promptMessageId && bot) {
       await addReaction(bot, p.promptMessageId, PASS_REACTION_EMOJI_ID, ctx);
     }
 
     if (!getWelcomeEnabled()) return;
     try {
-      const customSent = await trySendCustomWelcome({
-        selfId: p.selfId,
-        groupId: p.groupId,
-        userId: p.userId,
-        groupName: p.groupName,
-      }, bot);
+      const customSent = await trySendCustomWelcome(
+        {
+          selfId: p.selfId,
+          groupId: p.groupId,
+          userId: p.userId,
+          groupName: p.groupName,
+        },
+        bot,
+      );
       if (customSent) return;
-      await triggerSingleWelcome({
-        ctx,
-        aiService,
-        getConfig,
-        selfId: p.selfId,
-        groupId: p.groupId,
-        groupName: p.groupName,
-        userId: p.userId,
-        memberName: p.memberName,
-        promptInjections: [VERIFY_PASS_PROMPT_INJECTION],
-      });
+      await triggerSingleWelcome(
+        {
+          ctx,
+          aiService,
+          getConfig,
+          selfId: p.selfId,
+          groupId: p.groupId,
+          groupName: p.groupName,
+          userId: p.userId,
+          memberName: p.memberName,
+          promptInjections: [VERIFY_PASS_PROMPT_INJECTION],
+        },
+        bot ?? p.bot,
+      );
     } catch (err) {
       ctx.logger.error(`admin verify 通过后欢迎失败: ${err}`);
     }
@@ -140,7 +148,7 @@ export function createVerifyController(
       return;
     }
     try {
-      await target.sendMessage({ type: "group", group_id: p.groupId}, [
+      await target.sendMessage({ type: "group", group_id: p.groupId }, [
         ctx.segment.at(String(p.userId)),
         ctx.segment.text(" 验证超时啦，下次再来哦～"),
       ]);
@@ -163,10 +171,14 @@ export function createVerifyController(
 
     if (!bot) return false;
 
-    const botRole = await getMemberRole(bot, info.groupId, info.selfId);
-    if (botRole !== "owner" && botRole !== "admin") {
+    const botRole = await tryGetMemberRole(bot, info.groupId, info.selfId);
+    if (botRole === undefined) {
+      ctx.logger.warn(
+        `admin verify 无法确认 Bot 在群 ${info.groupId} 的身份，本次跳过身份校验`,
+      );
+    } else if (botRole !== "owner" && botRole !== "admin") {
       try {
-        await bot.sendMessage({ type: "group", group_id: info.groupId}, [
+        await bot.sendMessage({ type: "group", group_id: info.groupId }, [
           ctx.segment.text("我在不是管理员，没法入群验证啦，本群验证已关闭~"),
         ]);
       } catch (err) {
@@ -187,6 +199,11 @@ export function createVerifyController(
       info.userId,
     );
 
+    const key = pendingKey(info.selfId, info.groupId, info.userId);
+    // 同一成员可能因重复的入群事件被启动多次验证。先清掉旧条目，
+    // 否则旧条目残留的超时定时器会在新流程通过后仍把人踢出。
+    removePending(key);
+
     const entry: PendingVerify = {
       selfId: info.selfId,
       groupId: info.groupId,
@@ -205,7 +222,6 @@ export function createVerifyController(
       entry.reactionEmojiId = cfg.reactionEmojiId;
     }
 
-    const key = pendingKey(info.selfId, info.groupId, info.userId);
     pending.set(key, entry);
 
     if (mode === "reaction") {
@@ -266,7 +282,7 @@ export function createVerifyController(
       if (result.status === "progress") {
         if (bot) {
           try {
-            await bot.sendMessage({ type: "group", group_id: groupId}, [
+            await bot.sendMessage({ type: "group", group_id: groupId }, [
               ctx.segment.at(String(userId)),
               ctx.segment.text(` 答对一部分啦，还差 ${result.remaining} 个哦~`),
             ]);
@@ -288,63 +304,77 @@ export function createVerifyController(
     }
   }
 
-  async function onGroupReaction(event: RouteEvent<"notice.group.reaction">) {
+  async function onGroupReaction(
+    event: RouteEvent<"notice.group.reaction">,
+    match: (
+      p: PendingVerify,
+      event: RouteEvent<"notice.group.reaction">,
+    ) => boolean,
+  ) {
     const selfId = String(event?.self_id ?? "").trim();
     const groupId = String(event?.group_id ?? "").trim();
     const userId = String(event?.user_id ?? "").trim();
     if (!selfId || !groupId || !userId) return;
     if (userId === selfId) return;
-    const raw = event.raw as { is_add?: boolean } | undefined;
-    if (raw?.is_add === false) return;
 
     const key = pendingKey(selfId, groupId, userId);
     const p = pending.get(key);
     if (!p || p.passed || p.mode !== "reaction") return;
 
-    if (isReactionPass(p, event)) {
+    if (match(p, event)) {
       await passVerification(p, event.bot);
     }
   }
 
-  const messageDispose = ctx.handle(
-    "message.group",
-    async (event) => {
-      try {
-        await onGroupMessage(event);
-      } catch (err) {
-        ctx.logger.error(`admin verify message 处理失败: ${err}`);
-      }
-    },
-  );
+  const messageDispose = ctx.handle("message.group", async (event) => {
+    try {
+      await onGroupMessage(event);
+    } catch (err) {
+      ctx.logger.error(`admin verify message 处理失败: ${err}`);
+    }
+  });
 
-  const reactionDispose = ctx.handle(
-    "notice.group.reaction",
-    async (event) => {
+  const reactionDisposers = [
+    ctx.handle("onebotv11:notice.group.reaction", async (event) => {
       try {
-        await onGroupReaction(event);
+        await onGroupReaction(event, isOneBotReactionPass);
       } catch (err) {
         ctx.logger.error(`admin verify reaction 处理失败: ${err}`);
       }
-    },
-  );
+    }),
+    ctx.handle("icqq:notice.group.reaction", async (event) => {
+      try {
+        await onGroupReaction(event, isIcqqReactionPass);
+      } catch (err) {
+        ctx.logger.error(`admin verify reaction 处理失败: ${err}`);
+      }
+    }),
+    ctx.handle("milky:notice.group.reaction", async (event) => {
+      try {
+        await onGroupReaction(event, isMilkyReactionPass);
+      } catch (err) {
+        ctx.logger.error(`admin verify reaction 处理失败: ${err}`);
+      }
+    }),
+  ];
 
-  const decreaseDispose = ctx.handle(
-    "notice.group.decrease",
-    async (event) => {
-      const selfId = String(event?.self_id ?? "").trim();
-      const groupId = String(event?.group_id ?? "").trim();
-      const userId = String(event?.user_id ?? "").trim();
-      if (!selfId || !groupId || !userId) return;
-      const key = pendingKey(selfId, groupId, userId);
-      if (!pending.has(key)) return;
-      removePending(key);
-      ctx.logger.info(
-        `admin verify 成员 ${userId} 退出群 ${groupId}，清除验证队列`,
-      );
-    },
-  );
+  const decreaseDispose = ctx.handle("notice.group.decrease", async (event) => {
+    const selfId = String(event?.self_id ?? "").trim();
+    const groupId = String(event?.group_id ?? "").trim();
+    const userId = String(event?.user_id ?? "").trim();
+    if (!selfId || !groupId || !userId) return;
+    const key = pendingKey(selfId, groupId, userId);
+    if (!pending.has(key)) return;
+    removePending(key);
+    ctx.logger.info(
+      `admin verify 成员 ${userId} 退出群 ${groupId}，清除验证队列`,
+    );
+  });
 
-  async function restartVerification(info: MemberJoinInfo, bot?: Bot): Promise<boolean> {
+  async function restartVerification(
+    info: MemberJoinInfo,
+    bot?: Bot,
+  ): Promise<boolean> {
     removePending(pendingKey(info.selfId, info.groupId, info.userId));
     return startVerification(info, bot, true);
   }
@@ -370,16 +400,17 @@ export function createVerifyController(
     if (filename) {
       const imagePath = getGroupPromptImagePath(info.groupId, filename);
       if (!existsSync(imagePath)) {
-        ctx.logger.warn(
-          `admin verify 自定义入群提示图片缺失: ${imagePath}`,
-        );
+        ctx.logger.warn(`admin verify 自定义入群提示图片缺失: ${imagePath}`);
       } else {
         segments.push(ctx.segment.image(`file://${imagePath}`));
       }
     }
     if (!segments.length) return false;
     try {
-      await target.sendMessage({ type: "group", group_id: info.groupId}, segments);
+      await target.sendMessage(
+        { type: "group", group_id: info.groupId },
+        segments,
+      );
       return true;
     } catch (err) {
       ctx.logger.error(`admin verify 发送自定义入群提示失败: ${err}`);
@@ -396,7 +427,7 @@ export function createVerifyController(
       for (const p of pending.values()) clearTimers(p);
       pending.clear();
       messageDispose();
-      reactionDispose();
+      for (const dispose of reactionDisposers) dispose();
       decreaseDispose();
     },
   };
