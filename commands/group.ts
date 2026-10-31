@@ -12,6 +12,7 @@ import {
   parseDuration,
 } from "../config";
 import { replyAdminErrorNotice } from "./notice";
+import { isBareQuoteReply } from "../utils/quote-reply";
 
 function formatGroupRole(role: string): string {
   if (role === "owner") return "群主";
@@ -28,16 +29,19 @@ type GroupContext = CommandExecutionContext & {
 export function registerGroupAdminCommands(ctx: MiokuContext) {
   const register = (
     def: Omit<CommandDefinition, "handler">,
-    run: (c: GroupContext) => Promise<void>,
+    // 返回 false 表示这条不归本指令，让给后续处理者
+    run: (c: GroupContext) => Promise<boolean | void>,
   ) => {
     ctx.command({
       ...def,
       // 原设计:裸命令与 /命令 都可用;这里保留两者并补上 . 前缀
       prefixes: ["", ".", "/"],
+      // 私聊引用回复属于通知审批，裸指令让位；内层返回 false 必须原样冒泡
       handler: async (c) => {
         const event = c.event;
-        if (event.user_id === event.self_id) return;
-        if (event.message_type !== "group") return;
+        if (event.user_id === event.self_id) return false;
+        if (isBareQuoteReply(event)) return false;
+        if (event.message_type !== "group") return false;
         const bot = event.bot;
         if (!bot) return;
         const groupIdNum = String(event.group_id ?? "").trim();
@@ -48,7 +52,8 @@ export function registerGroupAdminCommands(ctx: MiokuContext) {
           String(event.user_id ?? "").trim(),
         );
         try {
-          await run({ ...c, bot, groupIdNum, senderRole });
+          // 内层返回 false 表示让位，必须原样冒泡给指令管理器
+          return await run({ ...c, bot, groupIdNum, senderRole });
         } catch (err) {
           ctx.logger.error(`[admin group] 未捕获异常: ${String(err)}`);
           await replyAdminErrorNotice({

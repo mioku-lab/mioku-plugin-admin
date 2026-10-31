@@ -516,6 +516,10 @@ export function registerNotificationHandlers(
     if (event.message_type !== "private") return;
     if (!ctx.isMaster?.(event)) return;
 
+    // 带前缀的是指令，不做通知审批（.退群 123456 / .撤回）
+    const text = (ctx.text(event) || "").trim();
+    if (/^[./#]/.test(text)) return false;
+
     const quotedText = await resolveQuotedText(event);
     if (!quotedText) {
       return;
@@ -525,20 +529,19 @@ export function registerNotificationHandlers(
     if (!target) {
       return;
     }
-    const text = (ctx.text(event) || "").trim();
 
     const selfId = String(event.self_id ?? "").trim();
     const bot = event.bot;
     if (!bot) {
       await event.reply("Bot不可用", true);
-      return;
+      return true;
     }
 
     if (target.type === "friend_message") {
       const payload = extractReplyPayloadSegments(event);
       if (!payload.length) {
         await event.reply("回复内容不能为空", true);
-        return;
+        return true;
       }
       try {
         await bot.sendMessage({ type: "private", user_id: target.userId}, payload);
@@ -549,18 +552,18 @@ export function registerNotificationHandlers(
         );
         await event.reply(`出错了，笨蛋～ ${String(err)}`, true);
       }
-      return;
+      return true;
     }
 
     if (target.type === "friend_request") {
       if (!isApproveText(text) && !isRejectText(text)) {
         await event.reply("请引用该消息回复「同意」或「拒绝」", true);
-        return;
+        return true;
       }
       const pending = shiftLatestFriendRequest(selfId, target.userId);
       if (!pending) {
         await event.reply("没找到待处理的好友申请", true);
-        return;
+        return true;
       }
 
       try {
@@ -576,13 +579,13 @@ export function registerNotificationHandlers(
         );
         await event.reply(`出错了，笨蛋～ ${String(err)}`, true);
       }
-      return;
+      return true;
     }
 
     if (target.type === "group_ban") {
       if (text !== "退群") {
         await event.reply("请引用该消息回复「退群」", true);
-        return;
+        return true;
       }
       try {
         await bot.leaveGroup(String(target.groupId), false);
@@ -593,13 +596,13 @@ export function registerNotificationHandlers(
         );
         await event.reply(`出错了，笨蛋～ ${String(err)}`, true);
       }
-      return;
+      return true;
     }
 
     if (target.type === "group_invite") {
       if (!isApproveText(text) && !isRejectText(text)) {
         await event.reply("请引用该消息回复「同意」或「拒绝」", true);
-        return;
+        return true;
       }
 
       const pending = shiftLatestGroupInvite(
@@ -609,7 +612,7 @@ export function registerNotificationHandlers(
       );
       if (!pending) {
         await event.reply("没找到待处理的群邀请", true);
-        return;
+        return true;
       }
 
       try {

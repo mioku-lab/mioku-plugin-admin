@@ -10,6 +10,7 @@ import type {
 import { createGroupRef } from "mioku";
 import { extractImageUrl } from "../config";
 import { replyAdminErrorNotice } from "./notice";
+import { isBareQuoteReply } from "../utils/quote-reply";
 
 function parseProfileSex(value: string): 0 | 1 | 2 {
   const normalized = String(value || "").trim();
@@ -168,9 +169,11 @@ export function registerPersonalCommands(ctx: MiokuContext) {
     ctx.command({
       prefixes: ["", ".", "/"],
       ...rest,
+      // 私聊引用回复属于通知审批，裸指令让位；内层返回 false 必须原样冒泡
       handler: async (c) => {
-        if (c.event.user_id === c.event.self_id) return;
-        await handler(c);
+        if (c.event.user_id === c.event.self_id) return false;
+        if (isBareQuoteReply(c.event)) return false;
+        return handler(c);
       },
     });
   };
@@ -325,7 +328,7 @@ export function registerPersonalCommands(ctx: MiokuContext) {
     usage: ".退群 群号",
     handler: async ({ event, body }) => {
       const bot = event.bot;
-      if (!bot) return;
+      if (!bot) return false;
       const targetGroup = parseInt(body.replace(/^\/?退群\s*/, "").trim(), 10);
       if (!targetGroup) {
         await replyAdminErrorNotice({
