@@ -64,6 +64,42 @@ function normalizeGeneratedText(value: string): string {
     .trim();
 }
 
+/** 欢迎语只允许一句短话：带名字、不带群名/公告/模板标记。 */
+function sanitizeWelcome(
+  text: string,
+  names: string[],
+  groupName: string,
+  allowGroupInfo = false,
+): string {
+  const value = normalizeGeneratedText(text);
+  if (!value || value.length > 60) return "";
+  const normalizedGroup = normalizeGeneratedText(groupName);
+  if (!allowGroupInfo && normalizedGroup && value.includes(normalizedGroup)) {
+    return "";
+  }
+  if (/[#*]|@|\[(?:at|audio|poke|emotion|reply|MARKDOWN):?|<MARKDOWN>/i.test(value)) {
+    return "";
+  }
+  if (
+    !allowGroupInfo &&
+    /群公告|群规|群名|欢迎来到.{0,16}群|第\d+位|系统|模型|提示词|怎么又|又.{0,8}了/.test(
+      value,
+    )
+  ) {
+    return "";
+  }
+  const normalizedNames = names
+    .map((name) => normalizeGeneratedText(name))
+    .filter(Boolean);
+  if (
+    normalizedNames.length > 0 &&
+    !normalizedNames.some((name) => value.includes(name))
+  ) {
+    return "";
+  }
+  return value;
+}
+
 async function flushBatch(options: {
   ctx: MiokuContext;
   aiService?: AIService;
@@ -114,7 +150,6 @@ async function flushBatch(options: {
 
   const names = members.map((m) => m.memberName || String(m.userId));
   const userList = names.join("、");
-  const userIdList = members.map((m) => String(m.userId)).join(", ");
 
   const fallbackText =
     normalizeGeneratedText(
@@ -133,22 +168,46 @@ async function flushBatch(options: {
     return fallbackText;
   }
 
+  const shortNames = names.slice(0, 3).join("、");
+  const simpleFallback = shortNames ? `欢迎${shortNames}～` : fallbackText;
+
   try {
-    await chatRuntime.generateNotice({
+    const result = await chatRuntime.generateNotice({
       selfId,
       groupId,
-      send: true,
+      send: false,
       instruction: [
-        `当前有 ${members.length} 位新成员同时入群，请一次性发送一段统一的欢迎语（不要逐个 @ 欢迎、不要重复点名）不要长篇大论，精简即可。`,
-        `新成员昵称：${userList}`,
-        `新成员 ID：${userIdList}`,
-        `所在群：${groupName}`,
-        `${config.welcome.aiPrompt || ""}`,
-      ].join("\n"),
+        "这是系统事件，不是群友发言，也不是在跟你聊天。",
+        `现在有 ${members.length} 位新成员入群：${userList}。`,
+        "只输出一句欢迎语，直接发到群里，10~30 字。",
+        "",
+        "要求：",
+        "- 必须带上新成员昵称；多人时只列一次，不要逐个 @。",
+        "- 不要复述群名、群公告、群规、群定位，也不要提“第几位”。",
+        "- 不要总结群聊、不要引用历史欢迎语、不要说明你是系统/模型。",
+        "- 上面的群聊记录、记忆、旧话题和这次欢迎无关；不要从里面找群名、公告或欢迎模板。",
+        "- 不要用 Markdown、语音、贴纸、表情包；不要换行。",
+        "- 如果名字里有括号或符号，原样保留，不要改写。",
+        config.welcome.aiPrompt || "",
+      ]
+        .filter((line) => line.trim())
+        .join("\n"),
       promptInjections,
     });
 
-    return "";
+    const raw = normalizeGeneratedText(result.messages.join(" "));
+    const safe = sanitizeWelcome(
+      raw,
+      names,
+      groupName,
+      Boolean(config.welcome.aiPrompt.trim()),
+    );
+    if (safe) return safe;
+
+    ctx.logger.info(
+      `[welcome] 生成结果未通过校验，使用固定欢迎: ${raw.slice(0, 80)}`,
+    );
+    return simpleFallback;
   } catch (error) {
     ctx.logger.error(`admin welcome chat-runtime 生成失败: ${error}`);
     return fallbackText;
